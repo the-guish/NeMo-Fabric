@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 import tomllib
@@ -41,6 +44,7 @@ from nemo_fabric_adapter_contract.models import RuntimeContext
 from nemo_fabric_adapters.claude import adapter
 
 ROOT = Path(__file__).resolve().parents[2]
+MOCK_CLAUDE_CLI = ROOT / "tests" / "fixtures" / "claude" / "mock-claude-cli.py"
 ANTHROPIC_AUTH_ENV_NAMES = {
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -299,6 +303,7 @@ def test_claude_descriptor_is_narrow_and_versioned():
                 "models.base_url",
                 "instructions.system",
                 "runtime.max_turns",
+                "runtime.keep_state",
                 "tools.enabled",
                 "tools.blocked",
                 "mcp",
@@ -314,7 +319,10 @@ def test_claude_descriptor_is_narrow_and_versioned():
                 }
             }
         },
-        "capabilities": {"metadata": {"health_checks": ["live", "active", "ready"]}},
+        "capabilities": {
+            "metadata": {"health_checks": ["live", "active", "ready"]},
+            "session_resume": True,
+        },
     }
 
 
@@ -2654,3 +2662,341 @@ def test_claude_relay_reports_invalid_or_unsupported_http_model_hosts(
     assert caught.value.code == "claude_relay_invalid_http_model_hosts"
     assert isinstance(caught.value.__cause__, adapter.RelayHttpModelError)
     write_configs.assert_not_called()
+
+
+@pytest.fixture(name="durable_payload")
+def durable_payload_fixture(claude_payload, tmp_path) -> dict[str, Any]:
+    """A runtime with retained storage, served by the mock Claude Code CLI."""
+    home = tmp_path / "home"
+    home.mkdir()
+    os.environ["HOME"] = str(home)
+    os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    os.environ["FABRIC_TEST_CLAUDE_CLI_PATH"] = str(MOCK_CLAUDE_CLI)
+    os.environ["CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"] = "1"
+    (tmp_path / "state").mkdir()
+    for name in ("mcp", "skills"):
+        claude_payload["config"].pop(name)
+    claude_payload.pop("capability_plan")
+    context = claude_payload["runtime_context"]
+    context["state_dir"] = str(tmp_path / "state")
+    context["environment"]["env"].update(
+        {
+            "MOCK_CLAUDE_CLI_LOG": str(tmp_path / "claude-args.jsonl"),
+            "MOCK_CLAUDE_CLI_HISTORY_LOG": str(tmp_path / "claude-history.jsonl"),
+        }
+    )
+    return claude_payload
+
+
+def session_reference(session_id: str, adapter_id: str = "nvidia.fabric.claude"):
+    return {
+        "schema_version": "fabric.session_ref/v1alpha1",
+        "adapter_id": adapter_id,
+        "session_id": session_id,
+    }
+
+
+async def start_durable(
+    payload: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    workspace: str | None = None,
+) -> tuple[adapter.ClaudeRuntime, dict[str, Any]]:
+    """Start a runtime, resuming ``session_id`` from ``workspace`` when given."""
+    if workspace is not None:
+        path = Path(payload["base_dir"]) / workspace
+        path.mkdir(exist_ok=True)
+        payload["runtime_context"]["environment"]["workspace"] = str(path)
+    start_payload = copy.deepcopy(payload)
+    start_payload.pop("request")
+    if session_id is not None:
+        start_payload["runtime_context"]["session_ref"] = session_reference(session_id)
+    runtime = adapter.ClaudeRuntime()
+    output = await runtime.start(lifecycle_start(start_payload))
+    return runtime, output
+
+
+async def invoke_text(
+    runtime: adapter.ClaudeRuntime,
+    payload: dict[str, Any],
+    text: str,
+    *,
+    acknowledge_recovery: bool = False,
+) -> AgentRunResult:
+    request = AgentRunRequest(input=text, acknowledge_recovery=acknowledge_recovery)
+    return await runtime.invoke(request, runtime_context(payload))
+
+
+def log_lines(path: Path) -> list[Any]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def live_transcript(payload: dict[str, Any], session_id: str) -> Path:
+    """Where Claude Code keeps the conversation for the current workspace."""
+    workspace = payload["runtime_context"]["environment"]["workspace"]
+    return (
+        Path(os.environ["HOME"])
+        / ".claude"
+        / "projects"
+        / adapter.sessions.project_key_for_directory(workspace)
+        / f"{session_id}.jsonl"
+    )
+
+
+def turn_marker(payload: dict[str, Any], session_id: str) -> Path:
+    digest = hashlib.sha256(session_id.encode()).hexdigest()
+    return (
+        Path(payload["runtime_context"]["state_dir"])
+        / ".fabric-turns"
+        / f"{digest}.json"
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+async def test_claude_fresh_durable_session_confirms_chosen_identity(
+    durable_payload, tmp_path
+):
+    runtime, output = await start_durable(durable_payload)
+    session_id = output["session_id"]
+    result = await invoke_text(runtime, durable_payload, "first request")
+    await runtime.stop()
+
+    assert output == {"session_id": session_id, "recovery_warnings": []}
+    assert adapter.sessions._is_uuid(session_id)
+    assert result.status is AgentRunStatus.SUCCEEDED
+    assert result.session_id == result.output["session_id"] == session_id
+    (arguments,) = log_lines(tmp_path / "claude-args.jsonl")
+    assert f"--session-id={session_id}" in arguments
+    assert not any(
+        argument.startswith(("--resume", "--fork-session", "--continue"))
+        for argument in arguments
+    )
+    # Claude Code keeps its own configuration folder; the adapter keeps a copy.
+    retained = tmp_path / "state" / "sessions" / f"{session_id}.jsonl"
+    assert (
+        retained.read_bytes()
+        == live_transcript(durable_payload, session_id).read_bytes()
+    )
+    assert json.loads(turn_marker(durable_payload, session_id).read_text()) == {
+        "state": "complete"
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+@pytest.mark.parametrize("workspace", ["workspace", "workspace-b"])
+async def test_claude_durable_session_resumes_with_same_identity(
+    durable_payload, tmp_path, workspace
+):
+    first, output = await start_durable(durable_payload)
+    session_id = output["session_id"]
+    await invoke_text(first, durable_payload, "remember cedar-428")
+    await first.stop()
+    # A replacement sandbox starts without Claude Code's earlier project folders.
+    shutil.rmtree(tmp_path / "home" / ".claude")
+
+    resumed, output = await start_durable(
+        durable_payload, session_id=session_id, workspace=workspace
+    )
+    result = await invoke_text(resumed, durable_payload, "what did I ask?")
+    await resumed.stop()
+
+    assert output == {"session_id": session_id, "recovery_warnings": []}
+    assert result.status is AgentRunStatus.SUCCEEDED
+    assert result.session_id == result.output["session_id"] == session_id
+    arguments = log_lines(tmp_path / "claude-args.jsonl")[-1]
+    assert f"--resume={session_id}" in arguments
+    assert not any(
+        argument.startswith(("--session-id", "--fork-session", "--continue"))
+        for argument in arguments
+    )
+    assert log_lines(tmp_path / "claude-history.jsonl")[-1] == {
+        "session_id": session_id,
+        "prompts": ["remember cedar-428", "what did I ask?"],
+    }
+    assert live_transcript(durable_payload, session_id).is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+async def test_claude_resume_before_first_turn_keeps_identity(
+    durable_payload, tmp_path
+):
+    first, output = await start_durable(durable_payload)
+    session_id = output["session_id"]
+    await first.stop()
+
+    resumed, output = await start_durable(durable_payload, session_id=session_id)
+    result = await invoke_text(resumed, durable_payload, "first request")
+    await resumed.stop()
+
+    assert output == {"session_id": session_id, "recovery_warnings": []}
+    assert result.session_id == session_id
+    arguments = log_lines(tmp_path / "claude-args.jsonl")[-1]
+    assert f"--session-id={session_id}" in arguments
+    assert not any(argument.startswith("--resume") for argument in arguments)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+@pytest.mark.parametrize(
+    "reference,retained,code",
+    [
+        (
+            session_reference(
+                "6f0c2c1e-43a6-4c8f-9d7e-0d7c2c9bb001", "nvidia.fabric.hermes"
+            ),
+            True,
+            "session_adapter_mismatch",
+        ),
+        (
+            session_reference("6f0c2c1e-43a6-4c8f-9d7e-0d7c2c9bb001"),
+            True,
+            "session_not_found",
+        ),
+        (session_reference("../escaped"), True, "session_not_found"),
+        (
+            session_reference("6f0c2c1e-43a6-4c8f-9d7e-0d7c2c9bb001"),
+            False,
+            "session_storage_required",
+        ),
+    ],
+    ids=[
+        "adapter-mismatch",
+        "missing-session",
+        "invalid-identity",
+        "no-retained-storage",
+    ],
+)
+async def test_claude_session_reference_rejections(
+    durable_payload, tmp_path, reference, retained, code
+):
+    context = durable_payload["runtime_context"]
+    context["session_ref"] = reference
+    if not retained:
+        context.pop("state_dir")
+    start_payload = dict(durable_payload)
+    start_payload.pop("request")
+    runtime = adapter.ClaudeRuntime()
+
+    with pytest.raises(adapter.lifecycle.LifecycleError) as caught:
+        await runtime.start(lifecycle_start(start_payload))
+    await runtime.stop()
+
+    assert caught.value.code == code
+    assert not (tmp_path / "claude-args.jsonl").exists()
+    assert runtime._mcp_config_path is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+async def test_claude_interrupted_turn_requires_acknowledged_recovery(
+    durable_payload, tmp_path
+):
+    durable_payload["runtime_context"]["environment"]["env"][
+        "MOCK_CLAUDE_CLI_EXIT_ON"
+    ] = "delete the branch"
+    first, output = await start_durable(durable_payload)
+    session_id = output["session_id"]
+    interrupted = await invoke_text(first, durable_payload, "delete the branch")
+    await first.stop()
+
+    resumed, output = await start_durable(
+        durable_payload, session_id=session_id, workspace="workspace-b"
+    )
+    refused = await invoke_text(resumed, durable_payload, "continue")
+    acknowledged = await invoke_text(
+        resumed, durable_payload, "inspect first", acknowledge_recovery=True
+    )
+    await resumed.stop()
+
+    assert interrupted.status is AgentRunStatus.FAILED
+    assert interrupted.session_id == session_id
+    (warning,) = output["recovery_warnings"]
+    assert warning["code"] == "session_recovery_required"
+    assert warning["metadata"] == {
+        "invocation_id": "invocation-1",
+        "request_id": "request-1",
+        "pending_tool_call_ids": [],
+        "external_effects": "unknown",
+    }
+    assert refused.status is AgentRunStatus.FAILED
+    assert refused.error.code == "session_recovery_required"
+    assert refused.session_id == session_id
+    assert acknowledged.status is AgentRunStatus.SUCCEEDED
+    assert acknowledged.session_id == session_id
+    # The refused request never reached Claude Code.
+    assert log_lines(tmp_path / "claude-history.jsonl")[-1]["prompts"] == [
+        "delete the branch",
+        "inspect first",
+    ]
+    assert json.loads(turn_marker(durable_payload, session_id).read_text()) == {
+        "state": "complete"
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+@pytest.mark.parametrize("boundary,warned", [("user", False), ("assistant", True)])
+async def test_claude_turn_marker_accepts_a_persisted_final_response(
+    durable_payload, boundary, warned
+):
+    first, output = await start_durable(durable_payload)
+    session_id = output["session_id"]
+    await invoke_text(first, durable_payload, "first request")
+    await first.stop()
+    entries = log_lines(live_transcript(durable_payload, session_id))
+    # Fabric stopped after recording the turn's start, before its completion.
+    turn_marker(durable_payload, session_id).write_text(
+        json.dumps(
+            {
+                "state": "running",
+                "request_id": "request-1",
+                "last_uuid": next(
+                    entry["uuid"] for entry in entries if entry["type"] == boundary
+                ),
+            }
+        )
+    )
+
+    resumed, output = await start_durable(durable_payload, session_id=session_id)
+    await resumed.stop()
+
+    assert [warning["code"] for warning in output["recovery_warnings"]] == (
+        ["session_recovery_required"] if warned else []
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses an executable POSIX fixture")
+async def test_claude_resume_uses_live_transcript_that_extends_retained_copy(
+    durable_payload, tmp_path
+):
+    first, output = await start_durable(durable_payload)
+    session_id = output["session_id"]
+    await invoke_text(first, durable_payload, "first request")
+    await first.stop()
+    # Claude Code recorded a later request before its runtime was lost.
+    with live_transcript(durable_payload, session_id).open("a") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "6f0c2c1e-43a6-4c8f-9d7e-0d7c2c9bb002",
+                    "message": {"role": "user", "content": "unsaved request"},
+                }
+            )
+            + "\n"
+        )
+    turn_marker(durable_payload, session_id).write_text(
+        json.dumps({"state": "running", "request_id": "request-2"})
+    )
+
+    resumed, output = await start_durable(
+        durable_payload, session_id=session_id, workspace="workspace-b"
+    )
+    await invoke_text(resumed, durable_payload, "next", acknowledge_recovery=True)
+    await resumed.stop()
+
+    assert output["recovery_warnings"][0]["metadata"]["request_id"] == "request-2"
+    assert log_lines(tmp_path / "claude-history.jsonl")[-1]["prompts"] == [
+        "first request",
+        "unsaved request",
+        "next",
+    ]
+    retained = tmp_path / "state" / "sessions" / f"{session_id}.jsonl"
+    assert b"unsaved request" in retained.read_bytes()

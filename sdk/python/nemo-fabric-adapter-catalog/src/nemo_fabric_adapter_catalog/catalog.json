@@ -11,7 +11,8 @@
               "active",
               "ready"
             ]
-          }
+          },
+          "session_resume": true
         },
         "config": {
           "accepts": [
@@ -19,6 +20,7 @@
             "models.base_url",
             "instructions.system",
             "runtime.max_turns",
+            "runtime.keep_state",
             "tools.enabled",
             "tools.blocked",
             "mcp",
@@ -235,7 +237,7 @@
         "name": "nemo-fabric-adapters-claude",
         "version": "0.7.0"
       },
-      "sha256": "303693778c2f6255a8a13f74c8abf2980a998149c93c47a1063913422c9671c8",
+      "sha256": "1ac617146f0a6c944874951b7767132ce785734e950d9b3fe754779d33dace7d",
       "source": "adapters/python/claude/claude.fabric-adapter.json"
     },
     "nvidia.fabric.cline": {

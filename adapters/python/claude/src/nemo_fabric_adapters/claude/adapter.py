@@ -57,6 +57,7 @@ from nemo_fabric_adapters.common.relay_http import (
 )
 from nemo_fabric_adapters.common import relay_hooks
 from nemo_fabric_adapters.common import utils as common_utils
+from nemo_fabric_adapters.claude import sessions
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1004,7 +1005,9 @@ def _detailed_token_usage(usage: dict[str, Any]) -> dict[str, int | bool]:
     return counters
 
 
-def _agent_run_result(output: dict[str, Any]) -> AgentRunResult:
+def _agent_run_result(
+    output: dict[str, Any], *, session_id: str | None = None
+) -> AgentRunResult:
     normalized = dict(output)
     failed = bool(normalized.pop("failed", False))
     reported_error = normalized.pop("error", None)
@@ -1044,6 +1047,7 @@ def _agent_run_result(output: dict[str, Any]) -> AgentRunResult:
     )
     return AgentRunResult(
         status=AgentRunStatus.FAILED if failed else AgentRunStatus.SUCCEEDED,
+        session_id=session_id,
         output=normalized,
         error=error,
         usage=agent_usage,
@@ -1169,6 +1173,36 @@ def _validate_result_session(
     return None
 
 
+def _finish_native_turn(
+    native_session: sessions.NativeSession, output: dict[str, Any]
+) -> dict[str, Any]:
+    """Retain the conversation after a turn and record whether the turn ended.
+
+    A terminal Claude result for the conversation, successful or not, ends the
+    turn. Without one, such as after a timeout or a lost process, completion is
+    uncertain and a resumed runtime requires acknowledgment.
+    """
+    completed = (
+        "subtype" in output and output.get("session_id") == native_session.session_id
+    )
+    try:
+        native_session.finish_turn(completed)
+    except lifecycle.LifecycleError as error:
+        LOGGER.error("Claude session could not be retained: %s", error.code)
+        native_session.recovery_required = True
+        return {
+            **output,
+            "completed": False,
+            "failed": True,
+            "error": {
+                "code": error.code,
+                "message": error.message,
+                "retryable": False,
+            },
+        }
+    return output
+
+
 def _as_lifecycle_error(error: ClaudeAdapterError) -> lifecycle.LifecycleError:
     return lifecycle.LifecycleError(
         error.code,
@@ -1196,6 +1230,7 @@ class ClaudeRuntime:
         self._agent_config: AgentConfig | None = None
         self._fabric_runtime_id: str | None = None
         self._claude_session_id: str | None = None
+        self._native_session: sessions.NativeSession | None = None
         self._client: ClaudeSDKClient | None = None
         self._cost_total: float | None = None
         self._relay: ClaudeRelaySettings | None = None
@@ -1352,8 +1387,12 @@ class ClaudeRuntime:
         self._mcp_warned.update(entry["name"] for entry in unavailable)
         return unavailable
 
-    async def start(self, payload: dict[str, Any]) -> None:
-        """Start the Claude Code client for the configured agent."""
+    async def start(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Start the Claude Code client for the configured agent.
+
+        With retained storage, start a new durable conversation or restore the
+        selected one, and confirm its identity in the start output.
+        """
         if self._client is not None:
             raise lifecycle.LifecycleError(
                 "claude_runtime_already_started",
@@ -1382,6 +1421,11 @@ class ClaudeRuntime:
             )
             if isinstance(options.mcp_servers, Path):
                 self._mcp_config_path = options.mcp_servers
+            native_session = sessions.open_session(
+                runtime_context, Path(options.cwd), options.env
+            )
+            if native_session is not None:
+                native_session.apply(options)
 
             options.stderr = diagnostics.capture
             client = ClaudeSDKClient(options)
@@ -1403,9 +1447,15 @@ class ClaudeRuntime:
         self._agent_config = agent_config
         self._fabric_runtime_id = fabric_runtime_id
         self._client = client
+        self._native_session = native_session
+        # A durable conversation keeps its identity from the first turn.
+        self._claude_session_id = (
+            native_session.session_id if native_session is not None else None
+        )
         self._mcp_warned = set()
         # A new Claude Code process starts its running cost total at zero.
         self._cost_total = 0.0
+        return native_session.start_output() if native_session is not None else None
 
     async def invoke(
         self,
@@ -1437,13 +1487,27 @@ class ClaudeRuntime:
                 "claude_runtime_mismatch",
                 "Claude invocation does not match the connected runtime",
             )
+        native_session = self._native_session
+        # Every result of a durable conversation confirms its identity.
+        session_id = native_session.session_id if native_session is not None else None
         if self._unusable:
             return _agent_run_result(
                 _failure(
                     "claude_runtime_unavailable",
                     "Claude runtime cannot accept another invocation after a runtime failure",
-                )
+                ),
+                session_id=session_id,
             )
+        if native_session is not None and native_session.recovery_required:
+            if not request.acknowledge_recovery:
+                return _agent_run_result(
+                    _failure(
+                        "session_recovery_required",
+                        "Inspect the restored state and explicitly acknowledge recovery before a new invocation.",
+                    ),
+                    session_id=session_id,
+                )
+            native_session.recovery_required = False
 
         invocation_deadline = lifecycle.invocation_deadline(runtime_context)
         try:
@@ -1460,11 +1524,15 @@ class ClaudeRuntime:
                 and relay_artifacts.expects_local_atif(relay.plugin_config)
                 else None
             )
+            if native_session is not None:
+                native_session.begin_turn(runtime_context)
             output = await self._run_query(
                 client,
                 prompt,
                 _remaining_timeout(invocation_deadline),
             )
+            if native_session is not None:
+                output = _finish_native_turn(native_session, output)
             if (
                 output.get("completed")
                 and relay is not None
@@ -1490,7 +1558,8 @@ class ClaudeRuntime:
                             ),
                             relay,
                             artifacts=[],
-                        )
+                        ),
+                        session_id=session_id,
                     )
 
         if not self._unusable:
@@ -1506,7 +1575,7 @@ class ClaudeRuntime:
                 output["mcp"] = mcp
         if self._relay is not None:
             output = _relay_output(output, self._relay)
-        return _agent_run_result(output)
+        return _agent_run_result(output, session_id=session_id)
 
     async def _run_query(
         self,
@@ -1617,7 +1686,9 @@ class ClaudeRuntime:
 
     async def stop(self) -> None:
         client = self._client
+        native_session = self._native_session
         self._client = None
+        self._native_session = None
         self._agent_config = None
         self._fabric_runtime_id = None
         self._claude_session_id = None
@@ -1637,6 +1708,15 @@ class ClaudeRuntime:
             self._gateway_process = None
             _cleanup_mcp_config(self._mcp_config_path)
             self._mcp_config_path = None
+        save_error: lifecycle.LifecycleError | None = None
+        if native_session is not None and not isinstance(
+            disconnect_error, asyncio.CancelledError
+        ):
+            # Claude Code has flushed its transcript once its process exits.
+            try:
+                native_session.save()
+            except lifecycle.LifecycleError as error:
+                save_error = error
         if isinstance(disconnect_error, asyncio.CancelledError):
             raise disconnect_error
         if disconnect_error is not None:
@@ -1651,6 +1731,8 @@ class ClaudeRuntime:
             ) from disconnect_error
         if cleanup_error is not None:
             raise _as_lifecycle_error(cleanup_error)
+        if save_error is not None:
+            raise save_error
 
     def _cleanup_failed_start(self) -> None:
         cleanup_error = _cleanup_relay(self._relay, self._gateway_process)

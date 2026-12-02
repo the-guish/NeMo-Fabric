@@ -189,6 +189,19 @@ install the CLI. NeMo Fabric owns sidecar supervision, Claude configuration,
 and upstream selection. Relay owns the gateway transport and semantic
 observability pipeline.
 
+## Resume a Conversation
+
+Set `runtime.keep_state=true` with an artifact directory to make each Claude
+conversation durable. Save `runtime.session_ref`, or `RunResult.session_ref`
+from `Fabric.run(...)`, and pass it as `session_ref` to continue the
+conversation in a later runtime, including from another
+`environment.workspace`. The adapter copies Claude Code's transcript into the
+retained state folder after each turn and restores it into the current
+workspace's Claude project folder before resuming, without moving
+`CLAUDE_CONFIG_DIR`. Refer to
+[Durable Sessions](https://github.com/NVIDIA/NeMo-Fabric/blob/main/adapters/python/claude/README.md#durable-sessions)
+for storage, error, and recovery behavior.
+
 ## Runtime Health
 
 `Fabric.check()` supports `live`, `active`, and `ready`. Liveness observes the owned CLI process. Active and ready require a fresh, valid `get_mcp_status()` response; reported MCP connection failures do not themselves fail readiness.

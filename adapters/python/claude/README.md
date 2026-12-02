@@ -73,7 +73,8 @@ host. `Fabric.run(...)` uses the same lifecycle around one invocation.
 One NeMo Fabric runtime maps to one live Claude session. The adapter records the
 terminal Claude session ID under the NeMo Fabric artifact root for correlation, but
 does not silently recreate a crashed host or replay an invocation. Start a new
-NeMo Fabric runtime when the host or SDK connection becomes unusable. Runtime
+NeMo Fabric runtime when the host or SDK connection becomes unusable. To continue
+the same conversation in a new runtime, use [durable sessions](#durable-sessions). Runtime
 hosting is adapter-declared; consumers do not configure a runtime strategy in
 `FabricConfig` or `harness.settings`.
 
@@ -88,6 +89,9 @@ Configure portable capabilities through the normalized `FabricConfig` fields:
   complete Claude system prompt. `append` preserves the `claude_code` preset and
   adds the configured content after it.
 - `runtime.max_turns` sets the Claude turn limit.
+- `runtime.keep_state` retains Claude conversations in the agent's state folder
+  so a later runtime can resume them; refer to
+  [Durable Sessions](#durable-sessions).
 - `runtime.timeout_seconds` sets the NeMo Fabric invocation deadline.
   Invocation deadlines use the normalized error code `timeout`; a Claude SDK request that times out earlier uses `claude_timed_out`. With a timeout under 10 seconds, NeMo Fabric's own timeout can stop the adapter host while the adapter interrupts Claude, which fails the invocation with a core `host_timeout` error instead.
 - `environment.workspace` sets the Claude working directory, and
@@ -319,7 +323,81 @@ assert first.output["session_id"] == second.output["session_id"]
 
 The runtime must remain on the same local host for its lifetime. A persisted
 NeMo Fabric-to-Claude correlation record is not an attach token and cannot recover a
-stopped or crashed local host.
+stopped or crashed local host. Resume the conversation in a new runtime instead.
+
+## Durable Sessions
+
+The descriptor declares `capabilities.session_resume`. Set
+`runtime.keep_state=true` and configure an artifact directory through
+`runtime.artifacts` or `environment.artifacts`. NeMo Fabric then gives the
+adapter a retained state folder,
+`<artifacts>/.fabric/state/nvidia.fabric.claude/<metadata.name>`, and the
+adapter starts a durable Claude conversation. Save `runtime.session_ref`, or
+`RunResult.session_ref` from `Fabric.run(...)`, and pass it as `session_ref` to
+continue that conversation in a later runtime:
+
+```python
+from nemo_fabric import Fabric, RunRequest, SessionRef
+
+config.runtime.keep_state = True
+fabric = Fabric()
+async with await fabric.start_runtime(config, base_dir=base_dir) as runtime:
+    saved = runtime.session_ref.to_mapping()
+    await runtime.invoke(input="Review the patch and list the open issues.")
+
+async with await fabric.start_runtime(
+    config, base_dir=base_dir, session_ref=SessionRef.from_mapping(saved)
+) as resumed:
+    if resumed.recovery_warnings:
+        # Inspect native and external state before acknowledging recovery.
+        result = await resumed.invoke(
+            request=RunRequest(
+                input="Continue after inspection.", acknowledge_recovery=True
+            )
+        )
+    else:
+        result = await resumed.invoke(input="Fix the first open issue.")
+```
+
+- **Identity.** A fresh durable runtime chooses a new UUID and passes it to
+  Claude Code as the session ID, so `runtime.session_ref` is available as soon
+  as `start_runtime(...)` returns, before the first turn. Every result confirms
+  the same identity. A resumed runtime passes `resume` with `fork_session` off,
+  so Claude Code continues under the same ID. Omitting `session_ref` always
+  starts a new conversation, even when the state folder holds earlier ones.
+- **Storage.** Claude Code keeps writing its transcript to
+  `$CLAUDE_CONFIG_DIR/projects/<project folder of the working directory>/<id>.jsonl`
+  (`~/.claude` by default), next to a `<id>/` folder for subagent transcripts
+  and stored tool results. The adapter does not move `CLAUDE_CONFIG_DIR`, so
+  Claude Code keeps its credentials and settings. After each turn and at stop,
+  the adapter copies the transcript and its folder into
+  `<state folder>/sessions/`.
+- **Another working directory.** Before resuming, the adapter copies the
+  retained transcript into the project folder of the current
+  `environment.workspace`, so a follow-up can run in a different or pooled
+  workspace, or in a replacement sandbox with an empty `~/.claude`. Files in the
+  earlier workspace are not copied; the conversation refers to them by their
+  earlier paths.
+- **Retention.** The reference resolves only within the same retained
+  artifact directory. Keep the complete `<artifacts>/.fabric/state/` tree
+  between runtimes. One runtime at a time can use a state folder; a second
+  fails with `state_in_use`. A resumed runtime keeps using the state folder in
+  which the conversation started, even if `metadata.name` has changed.
+- **Errors.** A reference for another adapter fails with
+  `session_adapter_mismatch`, an unknown conversation with `session_not_found`,
+  and a reference without `runtime.keep_state` with `session_storage_required`.
+  Fabric never falls back to a new conversation after a failed resume.
+- **Interrupted turns.** The adapter records each turn's start and end in the
+  state folder. A turn ends when Claude Code returns a terminal result,
+  successful or not. If a runtime was lost before that, and the transcript has
+  no final response after the turn started, the resumed runtime reports
+  `session_recovery_required` in `recovery_warnings`. Invocations then fail
+  with `session_recovery_required` until one passes
+  `acknowledge_recovery=True`. A turn that times out or loses Claude Code in a
+  live runtime also requires acknowledgment after resume. Earlier work is never
+  replayed. When the transcript Claude Code wrote is newer than the retained
+  copy and extends it, as after a lost adapter host, the adapter resumes from
+  Claude Code's transcript.
 
 ## Health Checks
 

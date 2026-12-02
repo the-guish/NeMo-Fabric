@@ -131,6 +131,7 @@
       "models.base_url",
       "instructions.system",
       "runtime.max_turns",
+      "runtime.keep_state",
       "tools.enabled",
       "tools.blocked",
       "mcp",
@@ -147,6 +148,7 @@
     }
   },
   "capabilities": {
-    "metadata": {"health_checks": ["live", "active", "ready"]}
+    "metadata": {"health_checks": ["live", "active", "ready"]},
+    "session_resume": true
   }
 }

@@ -187,7 +187,7 @@ For Hermes, embedded SDK execution is enabled and eager by default. Set `harness
 
 For Deep Agents, mini-SWE-agent, and the LangGraph custom-agent example, pass the same UUID string through `RunRequest.relay_session_root` on each conversation turn to group Relay trajectories under one session. Core forwards the typed field as `AgentRunRequest.relay_session_root`; context keys do not control Relay propagation. An unusable UUID preserves per-request behavior. The remaining adapters do not consume this field.
 
-For Hermes and OpenClaw cold resume, configure `runtime.keep_state` and retain the complete
+For Hermes, OpenClaw, and Claude cold resume, configure `runtime.keep_state` and retain the complete
 artifact state tree. Persist `Runtime.session_ref.to_mapping()` in caller-owned
 storage and pass `session_ref=SessionRef.from_mapping(saved_reference)`
 to `Fabric.start_runtime()`, `start_runtime_in()`, or `run()`. A new runtime ID
